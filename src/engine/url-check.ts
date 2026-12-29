@@ -36,9 +36,10 @@ export const DEVICES = [
 ] as const;
 type Device = (typeof DEVICES)[number];
 
-const MAX_TAPS = 5;
-/** On top of those: "Buy", "Sign up"… are always tried first. */
-const MAX_MONEY_TAPS = 3;
+/** Buttons with the same label on one page (cards in a list): this many are tapped, the rest are counted as repeats. */
+const SAME_LABEL = 3;
+/** Buttons are tapped after every screen has been measured, with the time that's left and at most this long. */
+const TAP_BUDGET_MS = 4 * 60_000;
 
 const MAX_PAGES = 8;
 /** Maximum height of a full-page screenshot (so it doesn't get too heavy). */
@@ -55,8 +56,14 @@ const PARALLEL = Number(process.env.USERB_URL_PARALLEL ?? 3);
 const UNSAFE = /(log-?out|sign-?out|salir|cerrar-?sesion|delete|borrar|eliminar|unsubscribe|checkout|pagar|pay)/i;
 
 export type Tap = { label: string; kind: "menu" | "button" | "search"; outcome: "ok" | "navigated" | "nothing" | "error"; detail: string; /** "Buy", "Pay", "Sign up"… */ money?: boolean };
+/**
+ * What happened with the buttons, counted rather than assumed. found = tapped + repeats + unreachable + left.
+ * Buttons inside forms, and ones like "Delete" or "Send", are never tapped: they're in `protected`, not in `found`.
+ */
+export type ButtonCount = { found: number; tapped: number; repeats: number; unreachable: number; left: number; protected: number };
 export type PageResult = {
   taps?: Tap[];
+  buttons?: ButtonCount;
   device: string;
   path: string;
   status: number;
@@ -89,6 +96,8 @@ export type UrlCheckResult = {
   durationMs: number;
   /** This version also taps "Buy", "Pay" and "Sign up" (older results didn't). */
   moneyTaps?: boolean;
+  /** Buttons on the iPhone and the desktop screen, all pages together. */
+  buttons?: ButtonCount & { pagesLeft: number };
   /** If the app was too slow for the time budget: how many screens were left unopened. */
   partial?: { skipped: number; planned: number };
   /** Phone speed, link previews, accessibility and outside security. */
@@ -231,9 +240,16 @@ const MARK_TAPS = `(() => {
     return sibs.map((s) => (s.getAttribute("aria-label") || s.innerText || "").replace(/\s+/g, " ").trim().slice(0, 30)).join("|");
   };
   const out = [];
-  let i = 0;
+  let i = 0, inForm = 0;
+  const sharedZone = (el) => {
+    if (el.closest("header, nav, footer, [role=banner], [role=navigation], [role=contentinfo], [role=dialog]")) return true;
+    for (let e = el; e && e !== document.body; e = e.parentElement) if (getComputedStyle(e).position === "fixed") return true;
+    return false;
+  };
+  const times = {};
   for (const el of Array.from(document.querySelectorAll("button, [role=button], [aria-expanded], [aria-haspopup], summary, [role=tab]"))) {
-    if (!visible(el) || el.disabled || el.closest("form") || el.closest("a[href]") || el.getAttribute("type") === "submit") continue;
+    if (!visible(el) || el.disabled || el.closest("a[href]")) continue;
+    if (el.closest("form") || el.getAttribute("type") === "submit") { inForm++; continue; }
     const label = (el.getAttribute("aria-label") || el.innerText || el.getAttribute("title") || "").replace(/\\s+/g, " ").trim().slice(0, 50);
     const menu = /men[uú]|navegaci|navigation|hamburg|abrir|open/i.test(label) || el.hasAttribute("aria-controls") || el.getAttribute("aria-haspopup") === "true" || el.getAttribute("aria-haspopup") === "menu";
     el.setAttribute("data-userb-tap", String(++i));
@@ -241,9 +257,11 @@ const MARK_TAPS = `(() => {
     // Does it look different from ALL its siblings (background, color, weight or border)? That's how the open tab looks.
     const look = (e) => { const c = getComputedStyle(e); return [c.backgroundColor, c.color, c.fontWeight, c.borderBottomColor, c.borderBottomWidth].join("|"); };
     const distinct = !!group && Array.from(el.parentElement.children).filter((x) => x !== el && x.tagName === el.tagName && visible(x)).every((x) => look(x) !== look(el));
-    out.push({ id: String(i), label: label || "(sin texto)", menu, selected: isSelected(el), group, distinct });
+    const name = label || "(sin texto)";
+    times[name] = (times[name] || 0) + 1;
+    out.push({ id: String(i), label: name, nth: times[name], shared: sharedZone(el), menu, selected: isSelected(el), group, distinct });
   }
-  return out.sort((a, b) => (b.menu ? 1 : 0) - (a.menu ? 1 : 0)).slice(0, 40);
+  return { inForm, list: out.sort((a, b) => (b.menu ? 1 : 0) - (a.menu ? 1 : 0)) };
 })()`;
 /** Fingerprint of what is visible: if it changes on tap, the button did something. */
 const SIGNATURE = `(() => {
@@ -364,29 +382,52 @@ async function stitchedShot(browser: Browser, page: Page, device: Device, height
  * Forms are never submitted and anything a tap tries to send is cut (see write-guard.ts).
  * Flags the ones that do nothing or break the page.
  */
-async function tapAround(page: Page, url: string, errors: string[], guard: WriteGuard, signedIn: boolean): Promise<Tap[]> {
+type Mark = { id: string; label: string; nth: number; shared: boolean; menu: boolean; selected?: boolean; group?: string | null; distinct?: boolean };
+const mark = async (page: Page) => (await page.evaluate(MARK_TAPS).catch(() => null) as { inForm: number; list: Mark[] } | null) ?? { inForm: 0, list: [] };
+
+/** `claimed`: header, menu, footer and banner buttons already tapped on another page of this device. */
+type TapJob = { signedIn: boolean; claimed: Set<string>; deadline: number };
+
+async function tapAround(page: Page, url: string, errors: string[], guard: WriteGuard, job: TapJob): Promise<{ taps: Tap[]; buttons: ButtonCount }> {
+  const { signedIn, claimed, deadline } = job;
   const taps: Tap[] = [];
+  let chose = false;
+  // A button that opens the file picker ("Upload document") doesn't change the page, but it works.
+  page.on("filechooser", () => { chose = true; });
   const reset = async () => {
     guard.reload();
     await page.goto(url, { timeout: NAV_TIMEOUT, waitUntil: "domcontentloaded" }).catch(() => null);
     await page.waitForLoadState("networkidle", { timeout: 3_000 }).catch(() => {});
   };
-  let candidates = ((await page.evaluate(MARK_TAPS).catch(() => [])) as { id: string; label: string; menu: boolean; selected?: boolean; group?: string | null; distinct?: boolean }[]).filter((c) => tapPolicy(c.label, signedIn) !== "never");
-  const groups = new Map(candidates.filter((c) => c.group).map((c) => [c.label, { group: c.group!, distinct: !!c.distinct }]));
-  const seen = new Set<string>();
-  candidates = candidates.filter((c) => (seen.has(c.label) ? false : (seen.add(c.label), true)));
+  const first = await mark(page);
+  const allowed = first.list.filter((c) => tapPolicy(c.label, signedIn) !== "never");
+  const count: ButtonCount = { found: 0, tapped: 0, repeats: 0, unreachable: 0, left: 0, protected: first.inForm + first.list.length - allowed.length };
+  const groups = new Map(allowed.filter((c) => c.group).map((c) => [c.label, { group: c.group!, distinct: !!c.distinct }]));
   const isMoney = (label: string) => tapPolicy(label, signedIn) === "money";
-  candidates = [...candidates.filter((c) => isMoney(c.label)).slice(0, MAX_MONEY_TAPS), ...candidates.filter((c) => !isMoney(c.label)).slice(0, MAX_TAPS)];
-  for (const c0 of candidates) {
-    // Re-marked before every tap and found by label: after a reload (or if a cookie banner
-    // appears) the numbering changes and another button would be tapped.
-    type Mark = { id: string; label: string; menu: boolean; selected?: boolean };
-    let fresh = ((await page.evaluate(MARK_TAPS).catch(() => [])) as Mark[]).find((m) => m.label === c0.label);
+  // The same header or menu button on every page is one button.
+  const mine = allowed.filter((c) => {
+    if (!c.shared) return true;
+    const key = `${c.label}#${c.nth}`;
+    return claimed.has(key) ? false : (claimed.add(key), true);
+  });
+  count.found = mine.length;
+  const wanted = mine.filter((c) => c.nth <= SAME_LABEL || c.label === "(sin texto)");
+  count.repeats = mine.length - wanted.length;
+  const candidates = [...wanted.filter((c) => isMoney(c.label)), ...wanted.filter((c) => !isMoney(c.label))];
+  for (const [k, c0] of candidates.entries()) {
+    if (Date.now() > deadline) {
+      count.left = candidates.length - k;
+      break;
+    }
+    // Re-marked before every tap and found by label and position: after a reload (or if a cookie
+    // banner appears) the numbering changes and another button would be tapped.
+    const same = (m: Mark) => m.label === c0.label && m.nth === c0.nth;
+    let fresh = (await mark(page)).list.find(same);
     if (!fresh) {
       await reset();
-      fresh = ((await page.evaluate(MARK_TAPS).catch(() => [])) as Mark[]).find((m) => m.label === c0.label);
+      fresh = (await mark(page)).list.find(same);
     }
-    if (!fresh) continue;
+    if (!fresh) { count.unreachable++; continue; }
     const c = { ...c0, id: fresh.id, selected: fresh.selected };
     const before = (await page.evaluate(SIGNATURE).catch(() => "")) as string;
     const errorsBefore = errors.length;
@@ -395,24 +436,21 @@ async function tapAround(page: Page, url: string, errors: string[], guard: Write
     // It did something you can't see on the page: tried to send data, leave for another site, or open a window.
     const acted = () => guard.state.writes > g0.writes || guard.state.leaving.length > g0.leaving.length || guard.state.opened > g0.opened;
     const el = page.locator(`[data-userb-tap="${c.id}"]`).first();
-    // A button that opens the file picker ("Upload document") doesn't change the page, but it works.
-    const chooser = page.waitForEvent("filechooser", { timeout: 2_500 }).then(() => true, () => false);
+    chose = false;
     // If it can't be tapped normally (hidden, covered by something else), a visitor can't use it either: it isn't judged.
     const clicked = await el.click({ timeout: 3_000 }).then(() => true, () => false);
-    if (!clicked) continue;
+    if (!clicked) { count.unreachable++; continue; }
+    count.tapped++;
     await page.waitForTimeout(700);
-    let openedPicker = await chooser;
     let after = (await page.evaluate(SIGNATURE).catch(() => "")) as string;
     // Slow pages: the app wasn't ready yet. Wait and tap once more before saying "does nothing".
-    if (!openedPicker && after === before && !c.selected && errors.length === errorsBefore && !acted()) {
+    if (!chose && after === before && !c.selected && errors.length === errorsBefore && !acted()) {
       await page.waitForLoadState("load", { timeout: 4_000 }).catch(() => {});
       await page.waitForTimeout(1_200);
       after = (await page.evaluate(SIGNATURE).catch(() => "")) as string;
       if (after === before && !acted()) {
-        const again = page.waitForEvent("filechooser", { timeout: 2_000 }).then(() => true, () => false);
         await el.click({ timeout: 3_000 }).catch(() => {});
         await page.waitForTimeout(900);
-        openedPicker = await again;
         after = (await page.evaluate(SIGNATURE).catch(() => "")) as string;
       }
     }
@@ -425,7 +463,7 @@ async function tapAround(page: Page, url: string, errors: string[], guard: Write
     else if (guard.state.leaving.length > g0.leaving.length) taps.push({ label: c.label, kind, outcome: "navigated", detail: guard.state.leaving[guard.state.leaving.length - 1], ...money });
     else if (guard.state.writes > g0.writes) taps.push({ label: c.label, kind, outcome: "ok", detail: "tried to send data (cut by the test)", ...money });
     else if (guard.state.opened > g0.opened) taps.push({ label: c.label, kind, outcome: "ok", detail: "opened a window or dialog", ...money });
-    else if (openedPicker) taps.push({ label: c.label, kind, outcome: "ok", detail: "abre el selector de archivos" });
+    else if (chose) taps.push({ label: c.label, kind, outcome: "ok", detail: "abre el selector de archivos" });
     else if (new URL(page.url()).pathname !== new URL(url).pathname) taps.push({ label: c.label, kind, outcome: "navigated", detail: new URL(page.url()).pathname, ...money });
     else if (after !== before) taps.push({ label: c.label, kind, outcome: "ok", detail: "", ...money });
     else if (c.selected) taps.push({ label: c.label, kind, outcome: "ok", detail: "already selected" });
@@ -433,12 +471,11 @@ async function tapAround(page: Page, url: string, errors: string[], guard: Write
     // If it opened something or navigated, go back to the page as it was.
     if (after !== before || acted() || new URL(page.url()).pathname !== new URL(url).pathname) {
       await reset();
-      await page.evaluate(MARK_TAPS).catch(() => []);
     }
   }
   // The search box: typing and searching changes nothing in the app's data.
   const search = (await page.evaluate(SEARCH).catch(() => null)) as string | null;
-  if (search) {
+  if (search && Date.now() < deadline) {
     const before = (await page.evaluate(SIGNATURE).catch(() => "")) as string;
     const errorsBefore = errors.length;
     guard.start();
@@ -457,7 +494,7 @@ async function tapAround(page: Page, url: string, errors: string[], guard: Write
       detail: failed ? failed : !ok ? "couldn't type" : after !== before || sent ? "" : "searching changed nothing",
     });
   }
-  return settleTabs(taps, groups);
+  return { taps: settleTabs(taps, groups), buttons: count };
 }
 
 /**
@@ -492,7 +529,7 @@ export function botWallKind(v: { title: string; frameUrls: string[]; headers: Re
   return null;
 }
 
-async function visit(browser: Browser, base: URL, device: Device, path: string, shot: boolean, interact = false, storageState?: UrlCheckOptions["storageState"], headers?: Record<string, string>, bypass?: string): Promise<PageResult & { links: string[]; title: string; scripts: string[] }> {
+async function visit(browser: Browser, base: URL, device: Device, path: string, shot: boolean, interact: TapJob | null = null, storageState?: UrlCheckOptions["storageState"], headers?: Record<string, string>, bypass?: string): Promise<PageResult & { links: string[]; title: string; scripts: string[] }> {
   const context = await browser.newContext({
     // A service worker could send data behind the cut.
     ...(interact ? { serviceWorkers: "block" as const } : {}),
@@ -558,9 +595,9 @@ async function visit(browser: Browser, base: URL, device: Device, path: string, 
       form: !!document.querySelector('input[type="password"], input[type="email"]'),
     })).catch(() => ({ text: "", hrefs: [] as string[], form: false }))) as { text: string; hrefs: string[]; form: boolean };
     const placeholders = placeholdersIn({ title: m.title, text: extraText.text, hrefs: extraText.hrefs });
-    const taps = interact && res && res.status() < 400 ? await tapAround(page, new URL(path, base).toString(), errors, guard, !!storageState) : undefined;
+    const tapped = interact && res && res.status() < 400 ? await tapAround(page, new URL(path, base).toString(), errors, guard, interact) : undefined;
     return {
-      ...(taps ? { taps } : {}),
+      ...(tapped ?? {}),
       device: device.key, path, status: res?.status() ?? 0, loadMs,
       errors: [...new Set(pageErrors)].slice(0, 5), failedRequests: [...new Set(failed)].slice(0, 5),
       overflow: m.width > m.vw + 2 ? { width: m.width, offenders: m.offenders } : null,
@@ -594,7 +631,7 @@ export async function runUrlCheck(raw: string, log: (s: string) => void = () => 
   try {
     // 1. The home page on desktop: the pages to visit come from there.
     const desktop = DEVICES.find((d) => d.key === "desktop")!;
-    const first = await visit(browser, base, desktop, base.pathname || "/", true, !opts.noTaps, opts.storageState, opts.headers, opts.bypass);
+    const first = await visit(browser, base, desktop, base.pathname || "/", true, null, opts.storageState, opts.headers, opts.bypass);
     // Bot wall on the home page: there's nothing real to measure. Say so, without inventing problems.
     if (first.blocked) {
       const { links: _l, title: _t, scripts: _s, ...only } = first;
@@ -635,9 +672,8 @@ export async function runUrlCheck(raw: string, log: (s: string) => void = () => 
           continue;
         }
         // Screenshots: the home page on all screens; every page on iPhone and desktop.
-        // Buttons and search: on iPhone and desktop, if there's time left to tap them.
         const key = job.device.key;
-        const r = await visit(browser, base, job.device, job.path, job.path === home || key === "iphone-15" || key === "desktop", (key === "iphone-15" || key === "desktop") && left > 150_000 && !opts.noTaps, opts.storageState, opts.headers, opts.bypass);
+        const r = await visit(browser, base, job.device, job.path, job.path === home || key === "iphone-15" || key === "desktop", null, opts.storageState, opts.headers, opts.bypass);
         const { links: _l, title: _t, scripts: _s, ...rest } = r;
         done.push({ order: job.order, r: rest });
       }
@@ -646,7 +682,31 @@ export async function runUrlCheck(raw: string, log: (s: string) => void = () => 
     if (skipped) log(`tiempo agotado: ${skipped} de ${jobs.length} pantallas sin abrir\n`);
     const results: PageResult[] = [{ ...first, links: undefined, title: undefined, scripts: undefined } as unknown as PageResult, ...done.sort((a, b) => a.order - b.order).map((d) => d.r)];
 
-    // 3. Broken internal links.
+    // 3. Buttons and search, on iPhone and desktop. After measuring, so a page full of buttons never
+    // costs a screen. Every button is counted, and tapped if time allows.
+    if (!opts.noTaps) {
+      const deadline = Math.min(Date.now() + TAP_BUDGET_MS, started + BUDGET_MS - 75_000);
+      const claimed = new Map(["desktop", "iphone-15"].map((k) => [k, new Set<string>()]));
+      const targets = results.filter((x) => claimed.has(x.device) && x.status > 0 && x.status < 400 && !x.blocked);
+      const tapPage = async (x: PageResult) => {
+        if (Date.now() > deadline) return;
+        const r = await visit(browser, base, DEVICES.find((d) => d.key === x.device)!, x.path, false, { signedIn: !!opts.storageState, claimed: claimed.get(x.device)!, deadline }, opts.storageState, opts.headers, opts.bypass);
+        if (r.taps) { x.taps = r.taps; x.buttons = r.buttons; }
+      };
+      const isHome = (x: PageResult) => (x.path.replace(/\/$/, "") || "/") === home;
+      // The home page first: its header and menu count there and not on the other pages.
+      await Promise.all(targets.filter(isHome).map(tapPage));
+      const rest = targets.filter((x) => !isHome(x));
+      let n = 0;
+      await Promise.all(Array.from({ length: Math.max(1, PARALLEL) }, async () => { while (n < rest.length) await tapPage(rest[n++]); }));
+      const unopened = targets.filter((x) => !x.buttons).length;
+      if (unopened) log(`tap time is up: ${unopened} pages without tapping\n`);
+    }
+    const buttons = results.reduce<ButtonCount | undefined>((a, x) => (x.buttons ? (Object.fromEntries(Object.entries(x.buttons).map(([k, v]) => [k, v + (a?.[k as keyof ButtonCount] ?? 0)])) as ButtonCount) : a), undefined);
+    // Pages whose buttons were never counted: the total isn't complete, so it isn't presented as such.
+    const untapped = opts.noTaps ? 0 : results.filter((x) => ["desktop", "iphone-15"].includes(x.device) && x.status > 0 && x.status < 400 && !x.blocked && !x.buttons).length;
+
+    // 4. Broken internal links.
     const linkPaths = [...new Set(results.length ? internal : [])].slice(0, MAX_LINKS);
     const ctx = await browser.newContext();
     const brokenLinks: { path: string; status: number }[] = [];
@@ -655,7 +715,7 @@ export async function runUrlCheck(raw: string, log: (s: string) => void = () => 
       const s = await ctx.request.get(new URL(p, base).toString(), { timeout: 15_000, maxRedirects: 5 }).then((r) => r.status(), () => 0);
       if (s === 404 || s >= 500) brokenLinks.push({ path: p, status: s });
     }
-    // 4. Extra measurements, if time allows (each is independent: if one fails, the others go on).
+    // 5. Extra measurements, if time allows (each is independent: if one fails, the others go on).
     const extra: UrlExtra = {};
     const leftMs = () => BUDGET_MS + 60_000 - (Date.now() - started);
     // Can be skipped with a session: the extras are measured separately, signed out.
@@ -680,6 +740,7 @@ export async function runUrlCheck(raw: string, log: (s: string) => void = () => 
       ...(first.blocked ? { blocked: first.blocked } : {}),
       ...(Object.keys(extra).length ? { extra } : {}),
       ...(!opts.noTaps && !opts.storageState ? { moneyTaps: true } : {}),
+      ...(buttons ? { buttons: { ...buttons, pagesLeft: untapped } } : {}),
       url: base.toString(), finalUrl: base.toString(), title: first.title, pages, results, brokenLinks, durationMs: Date.now() - started,
       ...(skipped ? { partial: { skipped, planned: jobs.length + 1 } } : {}),
     };

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-/** crash-test <url> — opens your app on 11 screens, taps every button and tells you what to fix. */
+/** crash-test <url> — opens your app at 11 screen sizes, taps its buttons and tells you what to fix. */
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
@@ -10,8 +10,8 @@ import { renderMarkdown } from "./report.ts";
 
 const HELP = `Usage: crash-test <url> [options]
 
-Opens a published web app on 11 phone, tablet and desktop screens, taps every
-button, menu and search box, checks what anyone can see from outside, and prints
+Opens a published web app on 11 phone, tablet and desktop screens, taps the
+buttons, menus and search boxes it can safely tap, checks what anyone can see from outside, and prints
 what to fix first with a prompt for your AI builder. Read-only: it never submits
 forms or signs in, and blocks anything a button tries to send.
 

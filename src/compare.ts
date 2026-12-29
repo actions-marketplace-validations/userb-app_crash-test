@@ -68,7 +68,6 @@ function lookedAgain(a: Atom, now: UrlCheckResult): boolean {
   const e = now.extra;
   if (a.kind === "brokenLink") return true;
   if (a.kind === "openPage") return !!e?.attack?.checked.includes(a.path ?? "");
-  if (a.tap) return now.results.some((x) => x.path === a.path && (x.taps?.length ?? 0) > 0);
   if (a.path) return now.pages.includes(a.path) || now.results.some((x) => x.path === a.path);
   if (a.kind === "slowLcp") return !!e?.perf;
   if (a.kind === "noindex" || a.kind === "ogBroken") return !!e?.share;
@@ -83,16 +82,23 @@ function lookedAgain(a: Atom, now: UrlCheckResult): boolean {
 export function compareChecks(before: UrlCheckResult, now: UrlCheckResult): Comparison {
   const prev = atoms(before);
   const cur = atoms(now);
-  // Older results never tapped "Buy" or "Sign up": finding a dead one now doesn't mean this change broke it.
-  const unseen = new Set(before.moneyTaps ? [] : now.results.flatMap((x) => (x.taps ?? []).filter((t) => t.money && t.outcome !== "ok").flatMap((t) => [`buttonDead|${x.path}|${t.label}`, `tapError|${x.path}|${t.label}`])));
   const prevKeys = new Set(prev.map((a) => a.key));
+  // A button the previous run never got to tap didn't break "with this change": it's pending.
+  // And the same header or menu button may show up on another page: it's recognized by its label.
+  const tapsOf = (r: UrlCheckResult) => r.results.flatMap((x) => (x.taps ?? []).map((t) => ({ ...t, path: x.path })));
+  const oldTaps = tapsOf(before);
+  const newTaps = tapsOf(now);
+  const all = (r: UrlCheckResult) => !!r.buttons && !r.buttons.left && !r.buttons.pagesLeft;
+  const notNew = (a: Atom) => a.tap && !prevKeys.has(a.key) && (prev.some((p) => p.tap && p.kind === a.kind && p.label === a.label) || (!all(before) && !oldTaps.some((t) => t.label === a.label)));
+  const elsewhere = (a: Atom) => a.tap && cur.some((c) => c.kind === a.kind && c.label === a.label);
   const curKeys = new Set(cur.map((a) => a.key));
-  const gone = prev.filter((a) => !curKeys.has(a.key));
+  const gone = prev.filter((a) => !curKeys.has(a.key) && !elsewhere(a));
+  const seen = (a: Atom) => (a.tap ? all(now) || newTaps.some((t) => t.label === a.label) : lookedAgain(a, now));
   return {
-    fresh: cur.filter((a) => !prevKeys.has(a.key) && !unseen.has(a.key)),
-    still: cur.filter((a) => prevKeys.has(a.key) || unseen.has(a.key)),
-    fixed: gone.filter((a) => lookedAgain(a, now)),
-    unchecked: gone.filter((a) => !lookedAgain(a, now)),
+    fresh: cur.filter((a) => !prevKeys.has(a.key) && !notNew(a)),
+    still: cur.filter((a) => prevKeys.has(a.key) || notNew(a)),
+    fixed: gone.filter(seen),
+    unchecked: gone.filter((a) => !seen(a)),
   };
 }
 

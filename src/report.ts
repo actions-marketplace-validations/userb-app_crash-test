@@ -16,7 +16,12 @@ export function renderMarkdown(r: UrlCheckResult, fixes: Fix[], v: Verdict, cmp?
   }
   const head = v.level === "high" ? `Not ready yet: ${v.high} important ${v.high === 1 ? "fix" : "fixes"} before launch` : v.level === "medium" ? `Looks solid: ${v.total} ${v.total === 1 ? "detail" : "details"} left to polish` : "Nothing to fix in what a visitor sees";
   L.push(`**${v.total ? dents(v.total) : "HELD"}** · ${head}`, "");
-  L.push(`${r.pages.length} pages · ${screens} screens · ${taps} buttons hit · ${(r.durationMs / 1000).toFixed(0)} s${r.partial ? ` · partial: ${r.partial.planned - r.partial.skipped} of ${r.partial.planned} screens (the app was slow)` : ""}`, "");
+  L.push(`${r.pages.length} pages · ${screens} screens · ${r.buttons ? `${r.buttons.tapped} of ${r.buttons.found}${r.buttons.pagesLeft ? "+" : ""}` : taps} buttons hit · ${(r.durationMs / 1000).toFixed(0)} s${r.partial ? ` · partial: ${r.partial.planned - r.partial.skipped} of ${r.partial.planned} screens (the app was slow)` : ""}`, "");
+  const b = r.buttons;
+  if (b && (b.left || b.repeats || b.unreachable || b.protected)) {
+    const why = [b.left && `${b.left} left when time ran out`, b.repeats && `${b.repeats} repeats of the same button (3 of each are tapped)`, b.unreachable && `${b.unreachable} out of reach (covered or gone after a reload)`, b.protected && `${b.protected} never tapped (in forms, or like "Delete")`].filter(Boolean);
+    L.push(`Not tapped: ${why.join(", ")}. Buttons are tapped on an iPhone and a desktop screen.`, "");
+  }
   L.push("| Area | Result |", "|---|---|");
   for (const k of Object.keys(AREA_NAMES) as Area[]) L.push(`| ${AREA_NAMES[k]} | ${v.areas[k] ? dents(v.areas[k]) : "HELD"} |`);
   if (cmp) {

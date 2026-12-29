@@ -2,7 +2,7 @@
 
 ![UserB crash-test: free, from your terminal, Claude, GitHub or userb.app](https://raw.githubusercontent.com/userb-app/crash-test/main/docs/demo.gif)
 
-**Find what breaks in your web app before your users do.** Buttons that do nothing, menus that don't open on a phone, pages that crash, secret keys in the browser code, admin pages open to anyone. It opens your app the way your visitors will, from an iPhone SE to a large desktop, taps every button, menu and search box, and tells you what to fix first, with a prompt you can paste straight into your AI builder (Lovable, Bolt, Replit, Cursor, v0…).
+**Find what breaks in your web app before your users do.** Buttons that do nothing, menus that don't open on a phone, pages that crash, secret keys in the browser code, admin pages open to anyone. It opens your app the way your visitors will, from an iPhone SE to a large desktop, taps the buttons, menus and search boxes it can safely tap, and tells you what to fix first, with a prompt you can paste straight into your AI builder (Lovable, Bolt, Replit, Cursor, v0…).
 
 ```bash
 npx playwright install chromium   # once
@@ -29,8 +29,8 @@ npx @userb/crash-test https://my-app.lovable.app
 
 | | |
 |---|---|
-| **11 screens** | iPhone SE to large desktop, including Galaxy, Pixel and iPads |
-| **Every button** | Menus, tabs, dropdowns and the search box are tapped. Flags buttons that do nothing and buttons that break the page |
+| **11 screen sizes** | iPhone SE to large desktop, including Galaxy, Pixel and iPads (emulated in Chromium). The home page on all of them, up to 7 more pages on four |
+| **Every button it can safely tap** | Counted and tapped at an iPhone and a desktop size: menus, tabs, dropdowns, "Buy", "Sign up" and the search box. Not the ones inside forms or like "Delete". The report says how many were tapped out of how many. Flags buttons that do nothing and buttons that break the page |
 | **Pages and links** | Pages that don't load, browser errors, failed data requests (Supabase, Firebase), broken links and images |
 | **Phones** | Content wider than the screen, text covered by other elements, buttons too small for a finger, tiny text |
 | **Security from outside** | Secret keys in the browser code (Stripe, Supabase service_role, OpenAI, AWS…), private pages that open without signing in (`/admin`, `/dashboard`…), downloadable `.env` / `.git`, source maps, HTTPS |
