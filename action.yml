@@ -1,5 +1,5 @@
 name: UserB crash-test
-description: "Crash-test a deployed web app on 11 screens. Taps every button, sees what attackers see, gives a fix prompt per problem."
+description: "Find what breaks before your users do: dead buttons, crashing pages, broken phone layouts, exposed keys. With fix prompts."
 author: UserB
 branding:
   icon: target
