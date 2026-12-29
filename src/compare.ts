@@ -83,12 +83,14 @@ function lookedAgain(a: Atom, now: UrlCheckResult): boolean {
 export function compareChecks(before: UrlCheckResult, now: UrlCheckResult): Comparison {
   const prev = atoms(before);
   const cur = atoms(now);
+  // Older results never tapped "Buy" or "Sign up": finding a dead one now doesn't mean this change broke it.
+  const unseen = new Set(before.moneyTaps ? [] : now.results.flatMap((x) => (x.taps ?? []).filter((t) => t.money && t.outcome !== "ok").flatMap((t) => [`buttonDead|${x.path}|${t.label}`, `tapError|${x.path}|${t.label}`])));
   const prevKeys = new Set(prev.map((a) => a.key));
   const curKeys = new Set(cur.map((a) => a.key));
   const gone = prev.filter((a) => !curKeys.has(a.key));
   return {
-    fresh: cur.filter((a) => !prevKeys.has(a.key)),
-    still: cur.filter((a) => prevKeys.has(a.key)),
+    fresh: cur.filter((a) => !prevKeys.has(a.key) && !unseen.has(a.key)),
+    still: cur.filter((a) => prevKeys.has(a.key) || unseen.has(a.key)),
     fixed: gone.filter((a) => lookedAgain(a, now)),
     unchecked: gone.filter((a) => !lookedAgain(a, now)),
   };

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.2 (2026-12-29)
+
+- Fix: anything a tapped button tries to send is now blocked in the browser. Before, a button outside a form (like "Add to cart") could send a request, although the README said it never would. If you ran 0.1.0 or 0.1.1 on a live site, check it for test records.
+- New: taps "Buy", "Pay", "Checkout" and "Sign up" to see whether they respond, without buying or creating anything. A dead one is reported first.
+- Fix: buttons that open a new tab, a dialog or another site are no longer reported as doing nothing.
+
 ## 0.1.1 (2026-12-20)
 
 - Docs: use it from Claude (the UserB Crash Lab connector), with no install.

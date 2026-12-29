@@ -6,7 +6,7 @@
 import { DEVICES, type PageResult, type UrlCheckResult } from "./engine/url-check.ts";
 
 export type Severity = "high" | "medium" | "low";
-export type FixKind = "exposed" | "secretKey" | "openPage" | "notLoaded" | "tapError" | "pageError" | "deadButtons" | "menuDead" | "searchDead" | "overflow" | "overlap" | "small" | "tiny" | "slow" | "brokenLinks" | "brokenImages";
+export type FixKind = "exposed" | "secretKey" | "openPage" | "notLoaded" | "tapError" | "pageError" | "deadButtons" | "moneyDead" | "menuDead" | "searchDead" | "overflow" | "overlap" | "small" | "tiny" | "slow" | "brokenLinks" | "brokenImages";
 export type Area = "security" | "works" | "mobile" | "speed";
 export type Fix = { kind: FixKind; key: string; severity: Severity; title: string; where: string; prompt: string };
 
@@ -20,6 +20,7 @@ const KINDS: Record<FixKind, { title: string; prompt: string }> = {
   tapError: { title: "Tapping \"{detail}\" breaks the page", prompt: "On {where}, tapping \"{detail}\" throws an error in the browser. Find the cause and fix it so the button works." },
   pageError: { title: "Error in the browser on {where}", prompt: "The browser shows this error on {where}: \"{detail}\". Find the cause and fix it." },
   deadButtons: { title: "Buttons that do nothing: {detail}", prompt: "These buttons do nothing when tapped: {detail}. Make each one do what it says, or remove it." },
+  moneyDead: { title: "The \"{detail}\" button does nothing", prompt: "On {where}, tapping \"{detail}\" does nothing: no page, no form, no message, and nothing is sent. Find out what it should do and connect it. If the feature isn't ready, hide the button. Check it on a phone too and don't change anything else." },
   menuDead: { title: "The \"{detail}\" menu doesn't open", prompt: "On {where}, the \"{detail}\" menu doesn't open when clicked or tapped. Fix it so it opens and closes." },
   searchDead: { title: "Search doesn't respond", prompt: "On {where}, typing in the search box and pressing Enter does nothing. Make it show results." },
   overflow: { title: "{where} is wider than the phone screen", prompt: "On phones, {where} is wider than the screen and scrolls sideways ({detail}). Make it fit 360px wide without horizontal scroll." },
@@ -33,7 +34,7 @@ const KINDS: Record<FixKind, { title: string; prompt: string }> = {
 
 const AREA: Record<FixKind, Area> = {
   secretKey: "security", exposed: "security", openPage: "security",
-  notLoaded: "works", tapError: "works", pageError: "works", deadButtons: "works", menuDead: "works", searchDead: "works", brokenLinks: "works", brokenImages: "works",
+  notLoaded: "works", tapError: "works", pageError: "works", deadButtons: "works", moneyDead: "works", menuDead: "works", searchDead: "works", brokenLinks: "works", brokenImages: "works",
   overflow: "mobile", overlap: "mobile", small: "mobile", tiny: "mobile",
   slow: "speed",
 };
@@ -68,7 +69,10 @@ export function fixesOf(r: UrlCheckResult): Fix[] {
   const taps = r.results.flatMap((x) => (x.taps ?? []).map((t) => ({ ...t, x })));
   for (const t of taps.filter((t) => t.outcome === "error").slice(0, 2)) add("tapError", "high", { where: `${t.x.path} · ${dev(t.x)}`, detail: t.label });
   for (const t of taps.filter((t) => t.outcome === "nothing" && t.kind === "menu").slice(0, 1)) add("menuDead", "high", { where: `${t.x.path} · ${dev(t.x)}`, detail: t.label });
-  const dead = [...new Map(taps.filter((t) => t.outcome === "nothing" && t.kind === "button").map((t) => [t.label, t])).values()];
+  const deadAll = [...new Map(taps.filter((t) => t.outcome === "nothing" && t.kind === "button").map((t) => [t.label, t])).values()];
+  // "Buy", "Pay", "Sign up": a dead one loses customers, so it goes first and on its own.
+  for (const t of deadAll.filter((t) => t.money).slice(0, 2)) add("moneyDead", "high", { where: `${t.x.path} · ${dev(t.x)}`, detail: t.label });
+  const dead = deadAll.filter((t) => !t.money);
   if (dead.length) add("deadButtons", "medium", { detail: dead.slice(0, 4).map((t) => `"${t.label}" (${t.x.path})`).join(", ") });
   for (const t of taps.filter((t) => t.outcome === "nothing" && t.kind === "search").slice(0, 1)) add("searchDead", "medium", { where: t.x.path });
 

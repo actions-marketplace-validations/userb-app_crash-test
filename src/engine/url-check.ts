@@ -11,6 +11,7 @@
  * Designed to run with no secrets at all: a malicious site has nothing to steal.
  * Even so, only public addresses are visited (http/https, no private or local IPs).
  */
+import { CUT_NOISE, tapPolicy, WriteGuard } from "./write-guard.ts";
 import { AUTH_PATH, measureA11y, measureAttack, measurePerf, measureSecurity, measureShare, placeholdersIn, type UrlExtra } from "./url-extra.ts";
 
 /** The app's database as seen from the browser (Supabase / Firebase). */
@@ -35,9 +36,9 @@ export const DEVICES = [
 ] as const;
 type Device = (typeof DEVICES)[number];
 
-/** Buttons that are never tapped on a real app (they would send data, charge or delete). */
-const DANGEROUS = /enviar|send|submit|comprar|buy|pagar|pay|checkout|suscrib|subscribe|contratar|reservar|eliminar|borrar|delete|remove|salir|cerrar sesi|log ?out|sign ?out|cancelar|confirmar|aceptar|publicar|guardar|save|registr|sign ?up|crear cuenta/i;
 const MAX_TAPS = 5;
+/** On top of those: "Buy", "Sign up"… are always tried first. */
+const MAX_MONEY_TAPS = 3;
 
 const MAX_PAGES = 8;
 /** Maximum height of a full-page screenshot (so it doesn't get too heavy). */
@@ -53,7 +54,7 @@ const DEFAULT_BUDGET_MS = Number(process.env.USERB_URL_BUDGET_MS ?? 8 * 60_000);
 const PARALLEL = Number(process.env.USERB_URL_PARALLEL ?? 3);
 const UNSAFE = /(log-?out|sign-?out|salir|cerrar-?sesion|delete|borrar|eliminar|unsubscribe|checkout|pagar|pay)/i;
 
-export type Tap = { label: string; kind: "menu" | "button" | "search"; outcome: "ok" | "navigated" | "nothing" | "error"; detail: string };
+export type Tap = { label: string; kind: "menu" | "button" | "search"; outcome: "ok" | "navigated" | "nothing" | "error"; detail: string; /** "Buy", "Pay", "Sign up"… */ money?: boolean };
 export type PageResult = {
   taps?: Tap[];
   device: string;
@@ -86,6 +87,8 @@ export type UrlCheckResult = {
   results: PageResult[];
   brokenLinks: { path: string; status: number }[];
   durationMs: number;
+  /** This version also taps "Buy", "Pay" and "Sign up" (older results didn't). */
+  moneyTaps?: boolean;
   /** If the app was too slow for the time budget: how many screens were left unopened. */
   partial?: { skipped: number; planned: number };
   /** Phone speed, link previews, accessibility and outside security. */
@@ -357,20 +360,23 @@ async function stitchedShot(browser: Browser, page: Page, device: Device, height
 }
 
 /**
- * Taps interface buttons (menus, tabs, dropdowns) and tries the search box,
- * without submitting forms or pressing anything that sends data. Flags the ones
- * that do nothing or break the page.
+ * Taps interface buttons (menus, tabs, dropdowns, "Buy", "Sign up") and tries the search box.
+ * Forms are never submitted and anything a tap tries to send is cut (see write-guard.ts).
+ * Flags the ones that do nothing or break the page.
  */
-async function tapAround(page: Page, url: string, errors: string[]): Promise<Tap[]> {
+async function tapAround(page: Page, url: string, errors: string[], guard: WriteGuard, signedIn: boolean): Promise<Tap[]> {
   const taps: Tap[] = [];
   const reset = async () => {
+    guard.reload();
     await page.goto(url, { timeout: NAV_TIMEOUT, waitUntil: "domcontentloaded" }).catch(() => null);
     await page.waitForLoadState("networkidle", { timeout: 3_000 }).catch(() => {});
   };
-  let candidates = ((await page.evaluate(MARK_TAPS).catch(() => [])) as { id: string; label: string; menu: boolean; selected?: boolean; group?: string | null; distinct?: boolean }[]).filter((c) => !DANGEROUS.test(c.label));
+  let candidates = ((await page.evaluate(MARK_TAPS).catch(() => [])) as { id: string; label: string; menu: boolean; selected?: boolean; group?: string | null; distinct?: boolean }[]).filter((c) => tapPolicy(c.label, signedIn) !== "never");
   const groups = new Map(candidates.filter((c) => c.group).map((c) => [c.label, { group: c.group!, distinct: !!c.distinct }]));
   const seen = new Set<string>();
-  candidates = candidates.filter((c) => (seen.has(c.label) ? false : (seen.add(c.label), true))).slice(0, MAX_TAPS);
+  candidates = candidates.filter((c) => (seen.has(c.label) ? false : (seen.add(c.label), true)));
+  const isMoney = (label: string) => tapPolicy(label, signedIn) === "money";
+  candidates = [...candidates.filter((c) => isMoney(c.label)).slice(0, MAX_MONEY_TAPS), ...candidates.filter((c) => !isMoney(c.label)).slice(0, MAX_TAPS)];
   for (const c0 of candidates) {
     // Re-marked before every tap and found by label: after a reload (or if a cookie banner
     // appears) the numbering changes and another button would be tapped.
@@ -384,6 +390,10 @@ async function tapAround(page: Page, url: string, errors: string[]): Promise<Tap
     const c = { ...c0, id: fresh.id, selected: fresh.selected };
     const before = (await page.evaluate(SIGNATURE).catch(() => "")) as string;
     const errorsBefore = errors.length;
+    guard.start();
+    const g0 = guard.snapshot();
+    // It did something you can't see on the page: tried to send data, leave for another site, or open a window.
+    const acted = () => guard.state.writes > g0.writes || guard.state.leaving.length > g0.leaving.length || guard.state.opened > g0.opened;
     const el = page.locator(`[data-userb-tap="${c.id}"]`).first();
     // A button that opens the file picker ("Upload document") doesn't change the page, but it works.
     const chooser = page.waitForEvent("filechooser", { timeout: 2_500 }).then(() => true, () => false);
@@ -394,11 +404,11 @@ async function tapAround(page: Page, url: string, errors: string[]): Promise<Tap
     let openedPicker = await chooser;
     let after = (await page.evaluate(SIGNATURE).catch(() => "")) as string;
     // Slow pages: the app wasn't ready yet. Wait and tap once more before saying "does nothing".
-    if (!openedPicker && after === before && !c.selected && errors.length === errorsBefore) {
+    if (!openedPicker && after === before && !c.selected && errors.length === errorsBefore && !acted()) {
       await page.waitForLoadState("load", { timeout: 4_000 }).catch(() => {});
       await page.waitForTimeout(1_200);
       after = (await page.evaluate(SIGNATURE).catch(() => "")) as string;
-      if (after === before) {
+      if (after === before && !acted()) {
         const again = page.waitForEvent("filechooser", { timeout: 2_000 }).then(() => true, () => false);
         await el.click({ timeout: 3_000 }).catch(() => {});
         await page.waitForTimeout(900);
@@ -407,14 +417,21 @@ async function tapAround(page: Page, url: string, errors: string[]): Promise<Tap
       }
     }
     const kind = c.menu ? "menu" : "button";
-    if (errors.length > errorsBefore) taps.push({ label: c.label, kind, outcome: "error", detail: errors[errors.length - 1] });
+    const money = isMoney(c.label) ? { money: true } : {};
+    // Errors caused by our own cut aren't the app's fault.
+    const cutTracker = guard.state.trackers > g0.trackers;
+    const real = guard.state.writes > g0.writes ? [] : errors.slice(errorsBefore).filter((e) => !((cutTracker || acted()) && CUT_NOISE.test(e)));
+    if (real.length) taps.push({ label: c.label, kind, outcome: "error", detail: real[real.length - 1], ...money });
+    else if (guard.state.leaving.length > g0.leaving.length) taps.push({ label: c.label, kind, outcome: "navigated", detail: guard.state.leaving[guard.state.leaving.length - 1], ...money });
+    else if (guard.state.writes > g0.writes) taps.push({ label: c.label, kind, outcome: "ok", detail: "tried to send data (cut by the test)", ...money });
+    else if (guard.state.opened > g0.opened) taps.push({ label: c.label, kind, outcome: "ok", detail: "opened a window or dialog", ...money });
     else if (openedPicker) taps.push({ label: c.label, kind, outcome: "ok", detail: "abre el selector de archivos" });
-    else if (new URL(page.url()).pathname !== new URL(url).pathname) taps.push({ label: c.label, kind, outcome: "navigated", detail: new URL(page.url()).pathname });
-    else if (after !== before) taps.push({ label: c.label, kind, outcome: "ok", detail: "" });
+    else if (new URL(page.url()).pathname !== new URL(url).pathname) taps.push({ label: c.label, kind, outcome: "navigated", detail: new URL(page.url()).pathname, ...money });
+    else if (after !== before) taps.push({ label: c.label, kind, outcome: "ok", detail: "", ...money });
     else if (c.selected) taps.push({ label: c.label, kind, outcome: "ok", detail: "already selected" });
-    else taps.push({ label: c.label, kind, outcome: "nothing", detail: "nothing changed on screen" });
+    else taps.push({ label: c.label, kind, outcome: "nothing", detail: "nothing changed on screen", ...money });
     // If it opened something or navigated, go back to the page as it was.
-    if (after !== before || new URL(page.url()).pathname !== new URL(url).pathname) {
+    if (after !== before || acted() || new URL(page.url()).pathname !== new URL(url).pathname) {
       await reset();
       await page.evaluate(MARK_TAPS).catch(() => []);
     }
@@ -424,15 +441,20 @@ async function tapAround(page: Page, url: string, errors: string[]): Promise<Tap
   if (search) {
     const before = (await page.evaluate(SIGNATURE).catch(() => "")) as string;
     const errorsBefore = errors.length;
+    guard.start();
+    const w0 = guard.state.writes;
     const box = page.locator("[data-userb-search]").first();
     const ok = await box.fill("prueba", { timeout: 3_000 }).then(() => box.press("Enter").then(() => true), () => false);
     await page.waitForTimeout(1_500);
     await page.waitForLoadState("networkidle", { timeout: 5_000 }).catch(() => {});
     const after = (await page.evaluate(SIGNATURE).catch(() => "")) as string;
+    // Some apps search with a POST: it was cut, so the results can't be judged.
+    const sent = guard.state.writes > w0;
+    const failed = sent ? undefined : errors.slice(errorsBefore).filter((e) => !CUT_NOISE.test(e)).pop();
     taps.push({
       label: search, kind: "search",
-      outcome: errors.length > errorsBefore ? "error" : !ok ? "nothing" : after !== before ? "ok" : "nothing",
-      detail: errors.length > errorsBefore ? errors[errors.length - 1] : !ok ? "couldn't type" : after !== before ? "" : "searching changed nothing",
+      outcome: failed ? "error" : !ok ? "nothing" : after !== before || sent ? "ok" : "nothing",
+      detail: failed ? failed : !ok ? "couldn't type" : after !== before || sent ? "" : "searching changed nothing",
     });
   }
   return settleTabs(taps, groups);
@@ -472,6 +494,8 @@ export function botWallKind(v: { title: string; frameUrls: string[]; headers: Re
 
 async function visit(browser: Browser, base: URL, device: Device, path: string, shot: boolean, interact = false, storageState?: UrlCheckOptions["storageState"], headers?: Record<string, string>, bypass?: string): Promise<PageResult & { links: string[]; title: string; scripts: string[] }> {
   const context = await browser.newContext({
+    // A service worker could send data behind the cut.
+    ...(interact ? { serviceWorkers: "block" as const } : {}),
     ...(headers ? { extraHTTPHeaders: headers } : {}),
     ...(storageState ? { storageState } : {}),
     viewport: { width: device.width, height: device.height },
@@ -483,6 +507,7 @@ async function visit(browser: Browser, base: URL, device: Device, path: string, 
       : "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36 UserB",
   });
   const page: Page = await context.newPage();
+  const guard = new WriteGuard(page);
   const errors: string[] = [];
   const failed: string[] = [];
   page.on("pageerror", (e) => errors.push(e.message.split("\n")[0].slice(0, 160)));
@@ -495,7 +520,7 @@ async function visit(browser: Browser, base: URL, device: Device, path: string, 
     else if (DB_HOST.test(u.hostname)) failed.push(`${r.request().method()} ${u.hostname.endsWith(".supabase.co") ? "Supabase" : "Firebase"} ${u.pathname} → ${r.status()}`);
   });
   // Only the app itself and its public resources; nothing local or private.
-  await page.route("**/*", (route) => {
+  await context.route("**/*", (route) => {
     const u = new URL(route.request().url());
     const h = u.hostname;
     if (process.env.USERB_URL_ALLOW_PRIVATE !== "1" && (!/^https?:$/.test(u.protocol) || h === "localhost" || (isIP(h) && isPrivateAddress(h)))) return route.abort();
@@ -503,6 +528,8 @@ async function visit(browser: Browser, base: URL, device: Device, path: string, 
     if (bypass && u.host === base.host) return route.continue({ headers: { ...route.request().headers(), "x-vercel-protection-bypass": bypass } });
     return route.continue();
   });
+  // Installed last, so it decides first.
+  if (interact) await guard.install(context);
   const t0 = Date.now();
   try {
     const res = await page.goto(new URL(path, base).toString(), { timeout: NAV_TIMEOUT, waitUntil: "domcontentloaded" });
@@ -531,7 +558,7 @@ async function visit(browser: Browser, base: URL, device: Device, path: string, 
       form: !!document.querySelector('input[type="password"], input[type="email"]'),
     })).catch(() => ({ text: "", hrefs: [] as string[], form: false }))) as { text: string; hrefs: string[]; form: boolean };
     const placeholders = placeholdersIn({ title: m.title, text: extraText.text, hrefs: extraText.hrefs });
-    const taps = interact && res && res.status() < 400 ? await tapAround(page, new URL(path, base).toString(), errors) : undefined;
+    const taps = interact && res && res.status() < 400 ? await tapAround(page, new URL(path, base).toString(), errors, guard, !!storageState) : undefined;
     return {
       ...(taps ? { taps } : {}),
       device: device.key, path, status: res?.status() ?? 0, loadMs,
@@ -652,6 +679,7 @@ export async function runUrlCheck(raw: string, log: (s: string) => void = () => 
     return {
       ...(first.blocked ? { blocked: first.blocked } : {}),
       ...(Object.keys(extra).length ? { extra } : {}),
+      ...(!opts.noTaps && !opts.storageState ? { moneyTaps: true } : {}),
       url: base.toString(), finalUrl: base.toString(), title: first.title, pages, results, brokenLinks, durationMs: Date.now() - started,
       ...(skipped ? { partial: { skipped, planned: jobs.length + 1 } } : {}),
     };

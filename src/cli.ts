@@ -13,7 +13,7 @@ const HELP = `Usage: crash-test <url> [options]
 Opens a published web app on 11 phone, tablet and desktop screens, taps every
 button, menu and search box, checks what anyone can see from outside, and prints
 what to fix first with a prompt for your AI builder. Read-only: it never submits
-forms, sends POST requests or signs in.
+forms or signs in, and blocks anything a button tries to send.
 
 Options:
   --md <file>           Write the Markdown report to a file (default: print it)

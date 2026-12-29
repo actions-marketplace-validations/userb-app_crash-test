@@ -19,6 +19,8 @@ test("crash test of a shop with planted problems (read-only)", { timeout: 600_00
     assert.ok(first.fixes.some((f) => f.kind === "openPage" && f.where === "/admin" && f.severity === "high"), "/admin opens without signing in");
     assert.ok(first.fixes.some((f) => f.kind === "tapError" && /Open chat/.test(f.title)), "the button that breaks the page");
     assert.ok(first.fixes.some((f) => f.kind === "deadButtons" && /See deals/.test(f.title)), "the button that does nothing");
+    assert.ok(first.fixes.some((f) => f.kind === "moneyDead" && f.severity === "high" && /Buy now/.test(f.title)), "the dead Buy button, on its own and serious");
+    assert.ok(!first.fixes.some((f) => /Sign up/.test(f.title)), "Sign up tries to send, so it works");
     assert.ok(!first.fixes.some((f) => /Write text/.test(f.title)), "the tab that is already open isn't flagged");
     assert.ok(kinds.includes("overflow") && kinds.includes("brokenLinks"), "too wide on phones and the broken link");
     assert.equal(site.posts(), 0, "it never sends a POST");
