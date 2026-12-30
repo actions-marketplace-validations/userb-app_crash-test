@@ -19,7 +19,7 @@ export function renderMarkdown(r: UrlCheckResult, fixes: Fix[], v: Verdict, cmp?
   L.push(`${r.pages.length} pages · ${screens} screens · ${r.buttons ? `${r.buttons.tapped} of ${r.buttons.found}${r.buttons.pagesLeft ? "+" : ""}` : taps} buttons hit · ${(r.durationMs / 1000).toFixed(0)} s${r.partial ? ` · partial: ${r.partial.planned - r.partial.skipped} of ${r.partial.planned} screens (the app was slow)` : ""}`, "");
   const b = r.buttons;
   if (b && (b.left || b.repeats || b.unreachable || b.protected)) {
-    const why = [b.left && `${b.left} left when time ran out`, b.repeats && `${b.repeats} repeats of the same button (3 of each are tapped)`, b.unreachable && `${b.unreachable} out of reach (covered or gone after a reload)`, b.protected && `${b.protected} never tapped (in forms, or like "Delete")`].filter(Boolean);
+    const why = [b.left && `${b.left} left when time ran out`, b.repeats && `${b.repeats} repeats of the same button (3 of each are tapped)`, b.unreachable && `${b.unreachable} that couldn't be judged (covered, gone after a reload, or on a page that moves by itself)`, b.protected && `${b.protected} never tapped (in forms, or like "Delete")`].filter(Boolean);
     L.push(`Not tapped: ${why.join(", ")}. Buttons are tapped on an iPhone and a desktop screen.`, "");
   }
   L.push("| Area | Result |", "|---|---|");
