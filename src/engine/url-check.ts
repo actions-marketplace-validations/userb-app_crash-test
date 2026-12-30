@@ -11,7 +11,7 @@
  * Designed to run with no secrets at all: a malicious site has nothing to steal.
  * Even so, only public addresses are visited (http/https, no private or local IPs).
  */
-import { CUT_NOISE, tapPolicy, WriteGuard } from "./write-guard.ts";
+import { isTracker, CUT_NOISE, tapPolicy, WriteGuard } from "./write-guard.ts";
 import { AUTH_PATH, measureA11y, measureAttack, measurePerf, measureSecurity, measureShare, placeholdersIn, type UrlExtra } from "./url-extra.ts";
 
 /** The app's database as seen from the browser (Supabase / Firebase). */
@@ -263,12 +263,53 @@ const MARK_TAPS = `(() => {
   }
   return { inForm, list: out.sort((a, b) => (b.menu ? 1 : 0) - (a.menu ? 1 : 0)) };
 })()`;
-/** Fingerprint of what is visible: if it changes on tap, the button did something. */
-const SIGNATURE = `(() => {
-  const vis = Array.from(document.querySelectorAll("body *")).filter((el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== "hidden"; }).length;
-  const exp = Array.from(document.querySelectorAll("[aria-expanded],[aria-selected],[open]")).map((e) => (e.getAttribute("aria-expanded") || "") + (e.getAttribute("aria-selected") || "") + (e.hasAttribute("open") ? "o" : "")).join("");
-  return location.pathname + location.search + location.hash + "|" + vis + "|" + document.body.innerText.length + "|" + exp + "|" + window.scrollY;
+/**
+ * Things a tap does that you can't see in the page's text: playing a sound, reading aloud,
+ * copying, sharing. Counted in the page, so a "Preview voice" or "Copy" button isn't called dead.
+ */
+const COUNT_ACTS = `(() => {
+  let n = 0;
+  const wrap = (o, k) => { try { const f = o && o[k]; if (typeof f === "function") o[k] = function (...a) { n++; return f.apply(this, a); }; } catch {} };
+  wrap(HTMLMediaElement.prototype, "play"); wrap(HTMLMediaElement.prototype, "pause");
+  if (window.speechSynthesis) wrap(Object.getPrototypeOf(window.speechSynthesis), "speak");
+  if (window.AudioScheduledSourceNode) wrap(AudioScheduledSourceNode.prototype, "start");
+  if (navigator.clipboard) { const c = Object.getPrototypeOf(navigator.clipboard); wrap(c, "writeText"); wrap(c, "write"); }
+  if (navigator.share) wrap(Navigator.prototype, "share");
+  wrap(Document.prototype, "execCommand"); wrap(Element.prototype, "requestFullscreen"); wrap(window, "print");
+  Object.defineProperty(window, "__userbActs", { get: () => n });
 })()`;
+/** Fingerprint of what a visitor can notice: if it changes on tap, the button did something. */
+const SIGNATURE = `(() => {
+  const all = Array.from(document.querySelectorAll("body *"));
+  const vis = all.filter((el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && getComputedStyle(el).visibility !== "hidden"; }).length;
+  const exp = Array.from(document.querySelectorAll("[aria-expanded],[aria-selected],[aria-pressed],[aria-checked],[open]")).map((e) => ["aria-expanded", "aria-selected", "aria-pressed", "aria-checked"].map((a) => e.getAttribute(a) || "").join("") + (e.hasAttribute("open") ? "o" : "")).join("");
+  const dots = Array.from(document.querySelectorAll("button,[role=button],[role=tab],[role=switch],[role=radio],[role=checkbox],summary")).slice(0, 300).map((e) => e.getAttribute("data-state") || "").join("");
+  // Text by content, not only length: "1" to "2" is a change. Carousels move without changing the text.
+  const text = document.body.innerText; let h = 0; for (let i = 0; i < text.length; i++) h = (h * 31 + text.charCodeAt(i)) | 0;
+  const scrolled = all.reduce((n, e) => n + (e.scrollLeft || 0) + (e.scrollTop || 0), 0);
+  const fields = Array.from(document.querySelectorAll("input,textarea,select")).map((e) => (e.type === "password" ? "" : String(e.value).length) + (e.checked ? "c" : "")).join(",");
+  const focus = document.activeElement && /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName) ? "f" : "";
+  return [location.pathname + location.search + location.hash, vis, h, text.length, exp, dots, Math.round(scrolled), fields, focus, Math.round(window.scrollY), window.__userbActs || 0].join("¦");
+})()`;
+/**
+ * Colors: the tapped button and its neighbours (picking an option often only repaints it) and the
+ * page (dark theme). Read with the mouse away and nothing focused: a dead button that lights up
+ * under the pointer still does nothing.
+ */
+const LOOK = (id: string) => `(() => {
+  if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+  const paint = (e) => { const c = getComputedStyle(e); return [c.backgroundColor, c.color, c.borderColor, c.fontWeight, c.opacity].join(","); };
+  const el = document.querySelector('[data-userb-tap="${id}"]');
+  const near = el ? [el, ...(el.parentElement ? Array.from(el.parentElement.children).slice(0, 8) : [])] : [];
+  const page = [document.documentElement, document.body, ...document.querySelectorAll("main,h1,h2")].slice(0, 8);
+  return near.map((e) => paint(e) + (typeof e.className === "string" ? e.className : "") + e.innerHTML.length).join("|") + "#" + page.map(paint).join("|");
+})()`;
+/** What changed between two fingerprints, leaving out what moves by itself (clocks, carousels). */
+const changedBy = (a: string, b: string, moving: Set<number>): "yes" | "moving" | "no" => {
+  if (a === b) return "no";
+  const x = a.split("¦"), y = b.split("¦");
+  return x.length !== y.length || x.some((v, i) => v !== y[i] && !moving.has(i)) ? "yes" : "moving";
+};
 const SEARCH = `(() => {
   const el = Array.from(document.querySelectorAll("input[type=search], [role=searchbox], input[name*=search i], input[name=q], input[name*=busca i], input[placeholder*=busca i], input[placeholder*=search i], input[aria-label*=busca i], input[aria-label*=search i]"))
     .find((e) => { const r = e.getBoundingClientRect(); const f = e.closest("form"); return r.width > 0 && r.height > 0 && !(f && (f.getAttribute("method") || "get").toLowerCase() === "post"); });
@@ -399,6 +440,20 @@ async function tapAround(page: Page, url: string, errors: string[], guard: Write
     await page.goto(url, { timeout: NAV_TIMEOUT, waitUntil: "domcontentloaded" }).catch(() => null);
     await page.waitForLoadState("networkidle", { timeout: 3_000 }).catch(() => {});
   };
+  // What moves without anyone tapping: a difference there proves nothing.
+  const moving = new Set<number>();
+  const sig = async () => (await page.evaluate(SIGNATURE).catch(() => "")) as string;
+  const look = async (id: string) => {
+    await page.mouse.move(0, 0).catch(() => {});
+    await page.evaluate(LOOK(id)).catch(() => "");
+    await page.waitForTimeout(250);
+    return (await page.evaluate(LOOK(id)).catch(() => "")) as string;
+  };
+  const still = (await sig()).split("¦");
+  for (let i = 0; i < 3; i++) {
+    await page.waitForTimeout(700);
+    (await sig()).split("¦").forEach((v, k) => v !== still[k] && moving.add(k));
+  }
   const first = await mark(page);
   const allowed = first.list.filter((c) => tapPolicy(c.label, signedIn) !== "never");
   const count: ButtonCount = { found: 0, tapped: 0, repeats: 0, unreachable: 0, left: 0, protected: first.inForm + first.list.length - allowed.length };
@@ -429,31 +484,39 @@ async function tapAround(page: Page, url: string, errors: string[], guard: Write
     }
     if (!fresh) { count.unreachable++; continue; }
     const c = { ...c0, id: fresh.id, selected: fresh.selected };
-    const before = (await page.evaluate(SIGNATURE).catch(() => "")) as string;
+    const el = page.locator(`[data-userb-tap="${c.id}"]`).first();
+    // Scrolled into view first: otherwise the scroll itself would look like the button's doing.
+    await el.scrollIntoViewIfNeeded({ timeout: 2_000 }).catch(() => {});
+    const looked = await look(c.id);
+    const before = await sig();
     const errorsBefore = errors.length;
     guard.start();
     const g0 = guard.snapshot();
     // It did something you can't see on the page: tried to send data, leave for another site, or open a window.
     const acted = () => guard.state.writes > g0.writes || guard.state.leaving.length > g0.leaving.length || guard.state.opened > g0.opened;
-    const el = page.locator(`[data-userb-tap="${c.id}"]`).first();
     chose = false;
     // If it can't be tapped normally (hidden, covered by something else), a visitor can't use it either: it isn't judged.
     const clicked = await el.click({ timeout: 3_000 }).then(() => true, () => false);
     if (!clicked) { count.unreachable++; continue; }
-    count.tapped++;
     await page.waitForTimeout(700);
-    let after = (await page.evaluate(SIGNATURE).catch(() => "")) as string;
+    const quiet = () => !chose && !c.selected && errors.length === errorsBefore && !acted();
+    let change = changedBy(before, await sig(), moving);
+    if (change !== "yes" && quiet() && (await look(c.id)) !== looked) change = "yes";
     // Slow pages: the app wasn't ready yet. Wait and tap once more before saying "does nothing".
-    if (!chose && after === before && !c.selected && errors.length === errorsBefore && !acted()) {
+    if (change !== "yes" && quiet()) {
       await page.waitForLoadState("load", { timeout: 4_000 }).catch(() => {});
       await page.waitForTimeout(1_200);
-      after = (await page.evaluate(SIGNATURE).catch(() => "")) as string;
-      if (after === before && !acted()) {
+      change = changedBy(before, await sig(), moving);
+      if (change !== "yes" && !acted()) {
         await el.click({ timeout: 3_000 }).catch(() => {});
         await page.waitForTimeout(900);
-        after = (await page.evaluate(SIGNATURE).catch(() => "")) as string;
+        change = changedBy(before, await sig(), moving);
+        if (change !== "yes" && (await look(c.id)) !== looked) change = "yes";
       }
     }
+    // The only difference is in something that moves by itself: it can't be judged either way.
+    if (change === "moving" && quiet()) { count.unreachable++; continue; }
+    count.tapped++;
     const kind = c.menu ? "menu" : "button";
     const money = isMoney(c.label) ? { money: true } : {};
     // Errors caused by our own cut aren't the app's fault.
@@ -465,11 +528,11 @@ async function tapAround(page: Page, url: string, errors: string[], guard: Write
     else if (guard.state.opened > g0.opened) taps.push({ label: c.label, kind, outcome: "ok", detail: "opened a window or dialog", ...money });
     else if (chose) taps.push({ label: c.label, kind, outcome: "ok", detail: "abre el selector de archivos" });
     else if (new URL(page.url()).pathname !== new URL(url).pathname) taps.push({ label: c.label, kind, outcome: "navigated", detail: new URL(page.url()).pathname, ...money });
-    else if (after !== before) taps.push({ label: c.label, kind, outcome: "ok", detail: "", ...money });
+    else if (change === "yes") taps.push({ label: c.label, kind, outcome: "ok", detail: "", ...money });
     else if (c.selected) taps.push({ label: c.label, kind, outcome: "ok", detail: "already selected" });
     else taps.push({ label: c.label, kind, outcome: "nothing", detail: "nothing changed on screen", ...money });
     // If it opened something or navigated, go back to the page as it was.
-    if (after !== before || acted() || new URL(page.url()).pathname !== new URL(url).pathname) {
+    if (change !== "no" || acted() || new URL(page.url()).pathname !== new URL(url).pathname) {
       await reset();
     }
   }
@@ -548,7 +611,8 @@ async function visit(browser: Browser, base: URL, device: Device, path: string, 
   const errors: string[] = [];
   const failed: string[] = [];
   page.on("pageerror", (e) => errors.push(e.message.split("\n")[0].slice(0, 160)));
-  page.on("console", (m) => m.type() === "error" && errors.push(m.text().slice(0, 160)));
+  // Analytics that fail to load (an ad blocker does the same) aren't a problem of the app or of a button.
+  page.on("console", (m) => m.type() === "error" && !(/^Failed to load resource/.test(m.text()) && isTracker(m.location().url)) && errors.push(m.text().slice(0, 160)));
   page.on("response", (r) => {
     const u = new URL(r.url());
     if (r.status() < 400) return;
@@ -566,7 +630,10 @@ async function visit(browser: Browser, base: URL, device: Device, path: string, 
     return route.continue();
   });
   // Installed last, so it decides first.
-  if (interact) await guard.install(context);
+  if (interact) {
+    await guard.install(context);
+    await context.addInitScript(COUNT_ACTS);
+  }
   const t0 = Date.now();
   try {
     const res = await page.goto(new URL(path, base).toString(), { timeout: NAV_TIMEOUT, waitUntil: "domcontentloaded" });
