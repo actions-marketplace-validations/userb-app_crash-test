@@ -5,6 +5,7 @@
 - Fix: fewer false alarms about "dead" buttons. A tap that plays a sound, copies, switches the theme, changes a color or a number, or moves a carousel now counts as working.
 - Fix: buttons on a page that moves by itself (clocks, live counters) are listed as not judged when there's no other sign they work.
 - Fix: a dead button further down the page could pass as working because the page scrolled to reach it.
+- Fix: a button that opens a new tab with `noopener` could stop the whole test (0.1.2). It now counts as working.
 - Fix: analytics that fail to load are no longer blamed on a button.
 
 ## 0.1.2 (2026-12-29)

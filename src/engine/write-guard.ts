@@ -67,7 +67,12 @@ export class WriteGuard {
         else this.state.writes++;
         return route.abort();
       }
-      const top = r.isNavigationRequest() && !r.frame().parentFrame();
+      // A tab opened with noopener: its first request comes before its frame exists, and asking for it
+      // throws (nobody catches it, so it used to take the whole test down).
+      let top = false;
+      if (r.isNavigationRequest()) {
+        try { top = !r.frame().parentFrame(); } catch { this.state.opened++; return route.abort(); }
+      }
       if (top && /^https?:/.test(r.url()) && site(r.url()) !== site(this.page.url())) {
         this.state.leaving.push(new URL(r.url()).hostname);
         return route.abort();
